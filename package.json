@@ -1,0 +1,19 @@
+{
+  "name": "tomato-ai-platform",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/start.mjs",
+    "dev": "node --disable-warning=ExperimentalWarning src/start.mjs --demo",
+    "test": "node --disable-warning=ExperimentalWarning --test test/platform.test.mjs",
+    "bench": "node --disable-warning=ExperimentalWarning test/load.mjs",
+    "smoke:live": "node test/live.mjs"
+  },
+  "dependencies": {
+    "ajv": "8.17.1"
+  }
+}

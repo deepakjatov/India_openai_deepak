@@ -1,0 +1,17 @@
+import { gatewayUrl, internalToken } from './config.mjs';
+import { ApiError } from './http.mjs';
+
+export async function gatewayChat(teamId, route, body, pin = false) {
+  const response = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+    method: 'POST', signal: AbortSignal.timeout(120000),
+    headers: {
+      authorization: `Bearer ${internalToken}`, 'content-type': 'application/json',
+      'x-tomato-team-id': teamId, 'x-tomato-route': route, 'x-tomato-pin': String(pin)
+    },
+    body: JSON.stringify(body)
+  });
+  const result = await response.json();
+  if (!response.ok) throw new ApiError(response.status, result.error?.code || 'gateway_error',
+    result.error?.message || 'The gateway could not complete the request.');
+  return { result, trace_id: response.headers.get('x-tomato-trace-id') };
+}

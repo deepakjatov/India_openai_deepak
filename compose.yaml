@@ -1,0 +1,35 @@
+x-tomato: &tomato
+  build: .
+  image: tomato-platform:local
+  env_file: .env
+  environment:
+    PORT: "3000"
+    HOST: "0.0.0.0"
+    SERVICE_HOST: "0.0.0.0"
+    GATEWAY_URL: http://gateway:3000
+    CONTROL_URL: http://control:3101
+    WORKER_URL: http://worker:3102
+    DATA_FILE: /app/data/tomato.sqlite
+    DEMO_MODE: "false"
+  volumes:
+    - tomato-data:/app/data
+  restart: unless-stopped
+
+services:
+  gateway:
+    <<: *tomato
+    command: ["node", "--disable-warning=ExperimentalWarning", "src/gateway.mjs"]
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000"
+    depends_on:
+      - control
+      - worker
+  control:
+    <<: *tomato
+    command: ["node", "--disable-warning=ExperimentalWarning", "src/control.mjs"]
+  worker:
+    <<: *tomato
+    command: ["node", "--disable-warning=ExperimentalWarning", "src/worker.mjs"]
+
+volumes:
+  tomato-data:
