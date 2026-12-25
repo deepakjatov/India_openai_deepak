@@ -41,6 +41,22 @@ Set `ENABLE_EVAL_HOOKS=true` on the evaluation instance. Demo mode enables the h
 - `GET /api/eval/providers` returns `{"providers":["openai","gemini"]}` when both providers are configured.
 - `X-Tomato-Chaos: fail-provider=openai` makes the gateway skip OpenAI for that request. Select `model: "openai"` to exercise fallback explicitly. The same applies to `gemini`. Chaos bypasses the cache and does not alter breaker state.
 
+### Review with your own provider keys
+
+On the [hosted refund agent](https://tomato-ai-platform-gold.vercel.app/#agent), open **Use your provider keys**, enter a restricted key for OpenAI or Gemini, and try order `TM-1042`. A successful live response is labeled **Evaluator credentials**. Adding both keys lets the gateway fall back between the two providers.
+
+To exercise the API, get a Tomato key from **API reference → Create evaluator key**, or call `POST /api/eval/team`. Include it in `Authorization: Bearer YOUR_TOMATO_KEY` and add one or both provider headers with each chat request:
+
+| Header | Value |
+| --- | --- |
+| `X-Tomato-OpenAI-Key` | Your OpenAI project API key |
+| `X-Tomato-Gemini-Key` | Your Gemini API key |
+| `X-Tomato-Mode` (response) | `evaluator-keys` for requests using these credentials |
+
+The gateway sends each credential to its matching provider using HTTPS. Tomato does not persist these credentials or place them in request traces. Usage is billed or counted against the evaluator's provider accounts. When keys are supplied, the request bypasses the semantic cache and shadow routing and only uses the supplied accounts.
+
+For a scripted live check, set `TOMATO_URL`, `EVAL_OPENAI_API_KEY`, and `EVAL_GEMINI_API_KEY` in your environment, then run `npm run smoke:live`. This exercises the full gateway with streamed tool calls and forced fallback using your accounts. Automated graders need to pass the provider headers to exercise live inference on the hosted demo. Requests without the headers use its simulator.
+
 ## Deploy on Vercel
 
 Import the Git repository as an **Other** project. [vercel.json](vercel.json) serves the dashboard and routes the gateway contract to the Node.js function.
@@ -49,6 +65,7 @@ Import the Git repository as an **Other** project. [vercel.json](vercel.json) se
 2. Set `ADMIN_TOKEN` to a high-entropy secret of at least 24 characters, or set `ADMIN_TOKEN_HASH` to its SHA-256 hex digest. Use the original token to sign in through **Teams & keys**.
 3. Add `OPENAI_API_KEY` and `GEMINI_API_KEY`, or set `USE_VERCEL_AI_GATEWAY=true` on a team with AI Gateway access and enable the project's OIDC token. Direct provider credentials take precedence for their corresponding provider.
 4. For the competition deployment, set `ENABLE_EVAL_HOOKS=true`. To let reviewers see the dashboard and try the mock refund agent without an admin token, set `PUBLIC_EVAL_OVERVIEW=true`. `PLATFORM_BUDGET_INR` bounds admission across all teams on Vercel and defaults to ₹300 for the database's lifetime.
+   Set `ENABLE_EVAL_BYOK=true` to allow request-scoped evaluator credentials. You can enable this with `DEMO_MODE=true` to preserve a simulator for visitors without credentials.
 5. Redeploy after connecting storage or updating environment variables. Run `npm run smoke:live` with `TOMATO_URL` set to the production alias. This sends billable requests to both real providers.
 
 `TOMATO_HOSTED_PREVIEW=true` enables a labeled, in-memory simulator only while Turso is unconfigured. Its data can reset between Vercel function instances. Connecting Turso and redeploying automatically selects live mode unless `DEMO_MODE=true` is set. Keep the production alias on Vercel for the review window. [Vercel Turso integration](https://vercel.com/marketplace/tursocloud), [AI Gateway authentication](https://vercel.com/docs/ai-gateway/authentication-and-byok)

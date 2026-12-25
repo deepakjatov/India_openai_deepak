@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { controlPort, demo, evalHooks, functionMode, gatewayUrl, internalToken, localDemo, remoteDatabase, serviceHost, assertEnvironment } from './config.mjs';
+import { controlPort, demo, evalHooks, evaluatorKeysEnabled, functionMode, gatewayUrl, internalToken, localDemo, remoteDatabase, serviceHost, assertEnvironment } from './config.mjs';
 import { ApiError, bearer, invalid, listen, matchesAdmin, missing, readJson, sendError, sendJson } from './http.mjs';
 import { all, createTeam, get, issueKey, limitProvisioning, provisionSystemTeam, readTeams, run, updateTeam } from './store.mjs';
 import { addPrompt, listPrompts, promotePrompt, seedPrompts } from './prompts.mjs';
@@ -12,6 +12,7 @@ import { scrub } from './guardrails.mjs';
 import { gatewayChat } from './client.mjs';
 import { handleMcp } from './mcp.mjs';
 import { background } from './background.mjs';
+import { readEvaluatorKeys } from './evaluator-keys.mjs';
 
 assertEnvironment();
 const assets = new Map([
@@ -121,7 +122,8 @@ function scheduleEvaluation() {
 const jsonRoutes = new Map([
   ['POST /api/admin/demo/traffic', demoTraffic],
   ['GET /api/admin/state', async (_, __, admin) => ({
-    mode: demo ? 'demo' : 'live', hosted: functionMode, admin, providers: await providerState()
+    mode: demo ? 'demo' : 'live', hosted: functionMode, admin, providers: await providerState(),
+    evaluator_keys: evaluatorKeysEnabled
   })],
   ['GET /api/admin/teams', async () => ({ teams: await readTeams() })],
   ['POST /api/admin/teams', async req => {
@@ -162,9 +164,10 @@ const jsonRoutes = new Map([
   ['GET /api/admin/orders', async () => ({ orders: await all('SELECT * FROM orders ORDER BY id') })],
   ['POST /api/admin/refund', async (req, _, admin) => {
     if (!admin) await limitProvisioning();
+    const evaluatorKeys = readEvaluatorKeys(req.headers);
     const { agentTeam } = await initializeWorkspace();
     const body = await readJson(req);
-    return resolveRefund(agentTeam, body.message, body.language);
+    return resolveRefund(agentTeam, body.message, body.language, evaluatorKeys, body.model);
   }]
 ]);
 
@@ -175,7 +178,7 @@ export async function requestHandler(req, res) {
   if (req.method === 'GET' && path === '/healthz') return sendJson(res, 200, { service: 'control' });
   if (req.method === 'GET' && path === '/api/status') return sendJson(res, 200, {
     mode: demo ? 'demo' : 'live', configured_providers: providers.length, evaluation_hooks: evalHooks,
-    persistent_storage: !functionMode || Boolean(remoteDatabase)
+    persistent_storage: !functionMode || Boolean(remoteDatabase), evaluator_keys: evaluatorKeysEnabled
   });
   if (path === '/mcp') return handleMcp(req, res);
   if (req.method === 'POST' && path === '/api/eval/team' && evalHooks) {

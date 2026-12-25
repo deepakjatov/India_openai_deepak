@@ -237,3 +237,60 @@ test('Vercel production entry handles rewrites, public refund, and hashed admin 
     await instance.stop();
   }
 });
+
+test('evaluator keys use only the supplied provider accounts in chat and refund workflows', async () => {
+  const instance = await startFunctionHarness({ evaluatorKeys: true });
+  try {
+    const target = instance.base;
+    const openai = 'openai-evaluator-fixture';
+    const gemini = 'gemini-evaluator-fixture';
+    const headers = { 'x-tomato-openai-key': openai, 'x-tomato-gemini-key': gemini };
+    const status = await (await json(target, '/api/status')).json();
+    assert.equal(status.mode, 'demo');
+    assert.equal(status.evaluator_keys, true);
+    const { api_key } = await (await json(target, '/api/eval/team', {})).json();
+    const forbidden = await chat(target, 'invalid', 'Call OpenAI', { model: 'openai' }, headers);
+    assert.equal(forbidden.status, 401);
+
+    const response = await chat(target, api_key, `Accidentally pasted ${gemini}`, { model: 'openai' }, headers);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-tomato-mode'), 'evaluator-keys');
+    assert.equal(response.headers.get('x-tomato-provider'), 'openai');
+    assert.equal(response.headers.get('x-tomato-cache'), 'BYPASS');
+    assert.equal((await response.json()).choices[0].message.content, 'Fixture response from openai');
+    const trace = await waitFor(async () => {
+      const item = await json(target, `/api/admin/traces/${response.headers.get('x-tomato-trace-id')}`);
+      return item.ok && await item.json();
+    });
+    assert.equal(trace.redactions.PROVIDER_KEY, 1);
+    assert.equal(trace.mode, 'evaluator-keys');
+    assert.ok(![openai, gemini].some(secret => JSON.stringify(trace).includes(secret)));
+
+    const stream = await chat(target, api_key, 'Reply pong', {
+      model: 'openai', stream: true, stream_options: { include_usage: true }
+    }, { ...headers, 'x-tomato-chaos': 'fail-provider=openai' });
+    assert.equal(stream.headers.get('x-tomato-mode'), 'evaluator-keys');
+    assert.equal(stream.headers.get('x-tomato-provider'), 'gemini');
+    const events = await frames(stream);
+    assert.equal(events[0].choices[0].delta.content, 'Fixture response from gemini');
+    assert.equal(events.at(-1).usage.total_tokens, 24);
+
+    const missingKey = await chat(target, api_key, 'Reply pong', { model: 'gemini' }, { 'x-tomato-openai-key': openai });
+    assert.equal(missingKey.status, 400);
+    const rejected = await chat(target, api_key, 'Reply pong', {}, { 'x-tomato-openai-key': 'incorrect-openai-fixture' });
+    assert.equal(rejected.status, 401);
+    assert.equal((await rejected.json()).error.code, 'provider_key_rejected');
+
+    const refund = await json(target, '/api/admin/refund', { message: 'Refund TM-1042', model: 'gemini' }, headers);
+    assert.equal(refund.status, 201);
+    const resolution = await refund.json();
+    assert.equal(resolution.mode, 'evaluator-keys');
+    assert.equal(resolution.message, 'Fixture response from gemini');
+    assert.deepEqual(resolution.steps.map(step => step.tool), ['lookup_order', 'check_refund_policy']);
+    const simulation = await chat(target, api_key, 'Reply pong');
+    assert.equal(simulation.headers.get('x-tomato-mode'), 'demo');
+    assert.equal((await simulation.json()).choices[0].message.content, 'pong');
+  } finally {
+    await instance.stop();
+  }
+});

@@ -6,6 +6,7 @@ export const demo = process.env.DEMO_MODE === 'true' ||
   (functionMode && !remoteDatabase && process.env.TOMATO_HOSTED_PREVIEW === 'true');
 export const localDemo = demo && !functionMode;
 export const evalHooks = localDemo || process.env.ENABLE_EVAL_HOOKS === 'true';
+export const evaluatorKeysEnabled = evalHooks && process.env.ENABLE_EVAL_BYOK === 'true';
 export const adminToken = process.env.ADMIN_TOKEN || (localDemo ? 'tomato-local-admin' : '');
 export const adminTokenHash = process.env.ADMIN_TOKEN_HASH || '';
 export const internalToken = process.env.INTERNAL_TOKEN || (functionMode ? randomBytes(32).toString('hex') : demo ? 'tomato-local-internal' : '');

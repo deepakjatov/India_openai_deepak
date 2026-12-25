@@ -30,9 +30,10 @@ async function toolResult(call, allowedIds, seen) {
     ? 'The outlet cancelled the order.' : 'The order falls within the seven-day review window.' };
 }
 
-export async function resolveRefund(teamId, input, language = 'English') {
+export async function resolveRefund(teamId, input, language = 'English', evaluatorKeys, model = 'auto') {
   if (typeof input !== 'string' || !input.trim() || input.length > 2000) throw invalid('Enter a refund message of up to 2000 characters.');
   if (!['English', 'Hindi'].includes(language)) throw invalid('Choose English or Hindi.');
+  if (!['auto', 'openai', 'gemini'].includes(model)) throw invalid('Choose Auto, OpenAI, or Gemini.');
   const allowedIds = new Set(input.toUpperCase().match(/\bTM-\d{4}\b/g) || []);
   const seen = new Set();
   const messages = [{ role: 'user', content: input }];
@@ -40,13 +41,14 @@ export async function resolveRefund(teamId, input, language = 'English') {
   const traces = [];
   for (let round = 0; round < 5; round++) {
     const { result, trace_id } = await gatewayChat(teamId, 'refund-agent', {
-      model: 'auto', messages, tools, temperature: 0, max_completion_tokens: 400,
+      model, messages, tools, temperature: 0, max_completion_tokens: 400,
       tomato: { prompt: { slug: 'refund-resolution', variables: { language } } }
-    });
+    }, false, evaluatorKeys);
     traces.push(trace_id);
     const message = result.choices[0].message;
     if (!message.tool_calls?.length && typeof message.content === 'string' && message.content.trim()) {
-      return { message: scrub(message.content), steps, traces, model: result.model };
+      return { message: scrub(message.content, {}, Object.values(evaluatorKeys || {})), steps, traces, model: result.model,
+        ...(evaluatorKeys ? { mode: 'evaluator-keys' } : {}) };
     }
     if (!message.tool_calls?.length || message.tool_calls.length > 4) break;
     messages.push({ role: 'assistant', content: message.content || null, tool_calls: message.tool_calls });

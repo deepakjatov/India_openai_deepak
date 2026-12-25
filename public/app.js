@@ -55,10 +55,10 @@ let agentMessage = '';
 const isDemo = () => state?.mode === 'demo';
 const page = () => Object.hasOwn(pages, location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
 
-async function request(path, method = 'GET', body) {
+async function request(path, method = 'GET', body, headers = {}) {
   const response = await fetch(path, {
     method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}),
-      ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...headers },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   const data = await response.json();
@@ -279,9 +279,15 @@ function datasetForm() {
 function agentPage(orders) {
   main.innerHTML = `${headings('Refund agent', 'Check refund eligibility against Tomato’s mock order database.')}
     <div class="agent-grid"><section class="card padded"><h2 class="title-space">Customer request</h2>
-    <form class="form" data-form="refund"><label>Message<textarea name="message" maxlength="2000" required
+    <form class="form" data-form="refund" method="post" autocomplete="off"><label>Message<textarea name="message" maxlength="2000" required
       placeholder="Is order TM-1042 eligible for a refund?">${esc(agentMessage)}</textarea></label>
       <label>Reply language<select name="language">${options([['English','English'],['Hindi','Hindi']])}</select></label>
+      ${state.evaluator_keys ? `<details class="evaluator-keys"><summary>Use your provider keys</summary>
+        <div class="form"><p class="subtext">Add one or both restricted project keys to use real models. Tomato forwards each key to its provider and clears the form on submit. Your provider account pays for usage.</p>
+        <label>OpenAI API key<input name="openai_key" type="password" autocomplete="new-password" maxlength="512" spellcheck="false"></label>
+        <label>Gemini API key<input name="gemini_key" type="password" autocomplete="new-password" maxlength="512" spellcheck="false"></label>
+        <label>Preferred provider<select name="model">${options([['auto','Auto'],['openai','OpenAI'],['gemini','Gemini']])}</select></label>
+        </div></details>` : ''}
       <div class="actions"><button class="button primary">Resolve request ${icon('arrow')}</button></div><div class="error-box" role="alert"></div>
       </form><div class="team-keys"><h3>Example orders</h3>${orders.map(order =>
         `<div class="row"><span class="subtext">${esc(order.item)} · ${esc(order.state)}</span>
@@ -297,7 +303,8 @@ function renderAnswer() {
     area.innerHTML = '<p class="subtext">Submit a request to see the reply, tool calls, and gateway traces.</p>';
     return;
   }
-  area.innerHTML = `<p class="answer">${esc(agentAnswer.message)}</p><div class="chips">${badge(agentAnswer.model, 'cool')}</div>
+  area.innerHTML = `<p class="answer">${esc(agentAnswer.message)}</p><div class="chips">${badge(agentAnswer.model, 'cool')}
+    ${agentAnswer.mode === 'evaluator-keys' ? badge('Evaluator credentials', 'good') : isDemo() ? badge('Simulated response') : ''}</div>
     <div class="team-keys"><h3>Tool calls</h3>
     ${agentAnswer.steps.length ? `<ul class="workflow">${agentAnswer.steps.map(step => `<li>
       <div class="row"><code>${esc(step.tool)}</code>${traceButton(step.trace_id)}</div><pre>${esc(JSON.stringify(step.result, null, 2))}</pre></li>`).join('')}</ul>` :
@@ -308,9 +315,14 @@ function renderAnswer() {
 function apiPage() {
   const command = `curl ${location.origin}/v1/chat/completions \\\n  -H "Authorization: Bearer YOUR_TOMATO_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"auto","messages":[{"role":"user","content":"What is your refund policy?"}]}'`;
   main.innerHTML = `${headings('API reference', 'Send OpenAI-compatible chat requests through the Tomato gateway.',
-    '<a class="button primary" href="#teams">Manage API keys</a>')}<div class="stack">
+    state.evaluator_keys ? button('evaluators-key', 'Create evaluator key', 'primary', 'plus') :
+      '<a class="button primary" href="#teams">Manage API keys</a>')}<div class="stack">
     <section class="card padded stack"><h2>Chat completions</h2><pre class="code-dark">${esc(command)}</pre>
       <p class="subtext">Set <code>stream: true</code> for server-sent events and <code>stream_options.include_usage: true</code> for the provider usage frame.</p></section>
+    ${state.evaluator_keys ? `<section class="card padded stack"><h2>Use evaluator credentials</h2>
+      <p class="subtext">Use the Tomato key from <code>POST /api/eval/team</code> as your Bearer token. Send restricted provider keys with <code>X-Tomato-OpenAI-Key</code> and <code>X-Tomato-Gemini-Key</code>.</p>
+      <p class="subtext">Supply both to test failover. The response header <code>X-Tomato-Mode</code> shows <code>evaluator-keys</code> for those requests.</p>
+    </section>` : ''}
     <section class="card padded stack"><h2>Request controls</h2>
       ${table(['Control', 'Behavior'], [
         ['<code>model</code>', 'A configured model gets preference. Auto and unknown names follow the team’s route policy.'],
@@ -405,6 +417,10 @@ document.addEventListener('click', async event => {
     if (action === 'edit-prompt') promptForm(prompts.find(prompt => prompt.slug === slug && prompt.version === Number(version)));
     if (action === 'new-eval') evalForm();
     if (action === 'new-dataset') datasetForm();
+    if (action === 'evaluators-key') {
+      el.disabled = true;
+      showKey((await request('/api/eval/team', 'POST', {})).api_key);
+    }
     if (action === 'copy-key') {
       await navigator.clipboard.writeText(document.querySelector('#key-value').textContent);
       notify('API key copied.');
@@ -459,10 +475,16 @@ document.addEventListener('submit', async event => {
       return;
     }
     if (kind === 'refund') {
-      agentMessage = fields.message;
+      const { message, language, model, openai_key, gemini_key } = fields;
+      const credentials = {
+        ...(openai_key?.trim() ? { 'x-tomato-openai-key': openai_key.trim() } : {}),
+        ...(gemini_key?.trim() ? { 'x-tomato-gemini-key': gemini_key.trim() } : {})
+      };
+      for (const input of form.querySelectorAll('input[type="password"]')) input.value = '';
+      agentMessage = message;
       document.querySelector('#agent-answer').innerHTML = '<p class="subtext" role="status">Checking the order and policy…</p>';
       try {
-        agentAnswer = await request('/api/admin/refund', 'POST', fields);
+        agentAnswer = await request('/api/admin/refund', 'POST', { message, language, model }, credentials);
         renderAnswer();
       } catch (error) {
         renderAnswer();

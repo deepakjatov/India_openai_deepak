@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as pause } from 'node:timers/promises';
 import { createClient } from '@libsql/client/web';
 import { dbPath, demo, deploymentBudget, functionMode, remoteDatabase, spendMicros } from './config.mjs';
 import { ApiError, invalid, missing } from './http.mjs';
@@ -71,8 +72,17 @@ let initialized;
 if (!remote && (!functionMode || demo)) {
   if (!functionMode) mkdirSync(dirname(dbPath), { recursive: true });
   db = new DatabaseSync(functionMode ? ':memory:' : dbPath);
-  db.exec('PRAGMA busy_timeout=1500; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;');
-  db.exec(schema);
+  db.exec('PRAGMA busy_timeout=1500;');
+  for (let attempt = 0; ; attempt++) {
+    try {
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;');
+      db.exec(schema);
+      break;
+    } catch (error) {
+      if (attempt >= 5 || ![5, 6].includes(error.errcode & 0xff)) throw error;
+      await pause(30 * (attempt + 1) + Math.random() * 25);
+    }
+  }
 }
 
 export function initializeStorage() {

@@ -7,9 +7,15 @@ const patterns = [
   ['PHONE', /(?<![\p{L}\d])\+[1-9](?:[ .-]?\d){9,14}(?!\d)|(?<![\p{L}\d])[6-9]\d{4}[ -]?\d{5}(?!\d)|(?<![\p{L}\d])\+?\d{1,3}[ .-]?\(\d{2,4}\)[ .-]?\d{3,4}[ .-]?\d{4}(?!\d)|(?<![\p{L}\d])1?[ -]?\d{3}[ .-]\d{3}[ .-]\d{4}(?!\d)/gu]
 ];
 
-export function scrub(value, counts = {}) {
+export function scrub(value, counts = {}, credentials = []) {
   if (typeof value === 'string') {
     let text = value.normalize('NFKC').replace(/[\u0966-\u096f]/g, digit => String(digit.charCodeAt(0) - 0x966));
+    for (const key of credentials) {
+      text = text.replaceAll(key, () => {
+        counts.PROVIDER_KEY = (counts.PROVIDER_KEY || 0) + 1;
+        return '[REDACTED_PROVIDER_KEY]';
+      });
+    }
     for (const [label, pattern] of patterns) {
       text = text.replace(pattern, () => {
         counts[label] = (counts[label] || 0) + 1;
@@ -18,9 +24,10 @@ export function scrub(value, counts = {}) {
     }
     return text;
   }
-  if (Array.isArray(value)) return value.map(item => scrub(item, counts));
+  if (Array.isArray(value)) return value.map(item => scrub(item, counts, credentials));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [scrub(key, counts), scrub(item, counts)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+      [scrub(key, counts, credentials), scrub(item, counts, credentials)]));
   }
   return value;
 }

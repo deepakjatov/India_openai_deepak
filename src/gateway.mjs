@@ -3,15 +3,16 @@ import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { setTimeout as pause } from 'node:timers/promises';
 import Ajv from 'ajv';
-import { controlUrl, demo, evalHooks, functionMode, gatewayPort, internalToken, providerTimeout, publicHost, assertEnvironment } from './config.mjs';
+import { controlUrl, demo, evalHooks, evaluatorKeysEnabled, functionMode, gatewayPort, internalToken, providerTimeout, publicHost, assertEnvironment } from './config.mjs';
 import { ApiError, bearer, event, invalid, listen, matchesSecret, readJson, sendError, sendJson, startSse } from './http.mjs';
 import { authenticate, chargeRpm, getTeam, hash, reserve, settle } from './store.mjs';
 import { enforceTopics, scrub, validateChat } from './guardrails.mjs';
 import { resolvePrompt } from './prompts.mjs';
 import { cacheQuery, lookup, remember } from './cache.mjs';
-import { acquire, asProviderError, callProvider, candidates, price, providers, publicProviders, release, usageOf } from './providers.mjs';
+import { acquire, asProviderError, callProvider, candidates, evaluatorModels, evaluatorProviders, price, providers, publicProviders, release, usageOf } from './providers.mjs';
 import { publishTrace, traceCounts } from './telemetry.mjs';
 import { background } from './background.mjs';
+import { evaluatorKeyHeaders, readEvaluatorKeys } from './evaluator-keys.mjs';
 
 assertEnvironment();
 const ajv = new Ajv({ strict: false, allErrors: false, validateFormats: false, ownProperties: true, addUsedSchema: false });
@@ -52,7 +53,7 @@ function estimate(body, provider) {
   return { tokens: input + output, micros: price(provider, { prompt_tokens: input, completion_tokens: output }) };
 }
 
-async function upstream(team, ranked, body, trace, chaos, consume) {
+async function upstream(team, ranked, body, trace, chaos, consume, keys) {
   let last;
   let budgetError;
   for (const [position, provider] of ranked.entries()) {
@@ -82,7 +83,7 @@ async function upstream(team, ranked, body, trace, chaos, consume) {
       let firstMs = 0;
       let committed = false;
       try {
-        const response = await callProvider(provider, body);
+        const response = await callProvider(provider, body, keys?.[provider.name]);
         const first = response.stream ? await response.stream.next() : null;
         if (first?.done) throw new Error('Empty SSE stream');
         firstMs = performance.now() - start;
@@ -118,6 +119,15 @@ async function upstream(team, ranked, body, trace, chaos, consume) {
     }
   }
   if (budgetError && !last) throw budgetError;
+  if (keys && (last?.status === 401 || last?.status === 403)) {
+    throw new ApiError(401, 'provider_key_rejected', 'A provider rejected the supplied key or model access.');
+  }
+  if (keys && last?.status === 400) {
+    throw new ApiError(400, 'provider_request_rejected', 'The provider rejected the request. Check the key and model access.');
+  }
+  if (keys && last?.status === 429) {
+    throw new ApiError(429, 'provider_quota_exceeded', 'The supplied provider account is out of quota or rate limited.', 2);
+  }
   throw new ApiError(503, 'providers_unavailable', 'All eligible providers are unavailable.', 2);
 }
 
@@ -145,6 +155,7 @@ async function chat(req, res) {
   const start = performance.now();
   const trace = {
     id: randomUUID(), ts: Date.now(), status: 200, route: 'default', provider: null, model: null,
+    mode: demo ? 'demo' : 'live',
     tokens: 0, prompt_tokens: 0, completion_tokens: 0, cost_micros: 0, provider_ms: 0,
     attempts: [], fallback: false, cache: 'bypass', redactions: {}, repaired: false
   };
@@ -157,11 +168,16 @@ async function chat(req, res) {
     if (!team) throw new ApiError(401, 'invalid_api_key', 'Team unavailable.');
     trace.team_id = team.id;
     if (key) await chargeRpm(key.id, team.rpm);
+    const evaluatorKeys = readEvaluatorKeys(req.headers);
+    const credentials = Object.values(evaluatorKeys || {});
+    const available = evaluatorKeys ? evaluatorProviders(team.id, evaluatorKeys) : providers;
+    if (evaluatorKeys) trace.mode = 'evaluator-keys';
+    res.setHeader('x-tomato-mode', trace.mode);
     const body = await readJson(req);
     const payload = validateChat(body);
     const route = req.headers['x-tomato-route'] || 'default';
     if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(route)) throw invalid('Invalid route name.');
-    trace.route = scrub(route);
+    trace.route = scrub(route, trace.redactions, credentials);
     trace.stream = body.stream === true;
     const policy = team.routes[route] || team.policy;
     trace.policy = policy;
@@ -171,19 +187,23 @@ async function chat(req, res) {
       trace.prompt = { slug: prompt.slug, version: prompt.version };
       payload.messages = [{ role: 'system', content: prompt.content }, ...payload.messages];
     }
-    const safe = scrub(payload, trace.redactions);
+    const safe = scrub(payload, trace.redactions, credentials);
     safe.temperature ??= 0;
     const validator = schemaValidator(safe.response_format);
     const chaos = evalHooks ? req.headers['x-tomato-chaos']?.match(/^fail-provider=([a-z0-9_-]+)$/)?.[1] : null;
-    if (chaos && !providers.some(provider => provider.name === chaos)) throw invalid('Unknown chaos provider.');
+    if (chaos && !evaluatorModels.some(provider => provider.name === chaos)) throw invalid('Unknown chaos provider.');
+    const requested = evaluatorModels.find(provider => provider.model === body.model || provider.name === body.model);
+    if (evaluatorKeys && requested && !evaluatorKeys[requested.name]) {
+      throw invalid('Supply an API key for the requested provider or use model "auto".');
+    }
     const isAuto = !providers.some(provider => provider.model === body.model || provider.name === body.model);
-    const variant = !isInternal && isAuto && team.ab_model && providers.some(provider => provider.model === team.ab_model);
+    const variant = !evaluatorKeys && !isInternal && isAuto && team.ab_model && providers.some(provider => provider.model === team.ab_model);
     if (variant) trace.variant = Number.parseInt(hash(trace.id).slice(0, 8), 16) % 100 < team.ab_percent ? 'candidate' : 'control';
     const model = trace.variant === 'candidate' ? team.ab_model : body.model;
-    const ranked = candidates(model, policy, { pin: isInternal && req.headers['x-tomato-pin'] === 'true' });
+    const ranked = candidates(model, policy, { pin: isInternal && req.headers['x-tomato-pin'] === 'true' }, available);
     if (!ranked.length) throw new ApiError(503, 'providers_unavailable', 'No eligible providers are configured.');
     const query = cacheQuery(team, route, policy, ranked[0].model, safe, trace.redactions,
-      isInternal || chaos || trace.variant || req.headers['x-tomato-cache'] === 'bypass');
+      evaluatorKeys || isInternal || chaos || trace.variant || req.headers['x-tomato-cache'] === 'bypass');
     if (query) trace.cache = 'miss';
     const cached = query && await lookup(query);
     if (cached) {
@@ -213,19 +233,19 @@ async function chat(req, res) {
           if (chunk.choices.length && !body.stream_options?.include_usage) delete chunk.usage;
           await event(res, chunk);
         }
-      });
+      }, evaluatorKeys);
       await event(res, '[DONE]');
       res.end();
       return;
     }
     const complete = request => upstream(team, ranked, { ...request, stream: false }, trace, chaos,
-      response => response.completion);
+      response => response.completion, evaluatorKeys);
     let completion = await complete(safe);
     if (validator && !matchesOutput(completion, validator)) {
       trace.repaired = true;
       completion = await complete({
         ...safe, messages: [...safe.messages,
-          { role: 'assistant', content: scrub(String(completion.choices[0]?.message?.content || '').slice(0, 8000), trace.redactions) },
+          { role: 'assistant', content: scrub(String(completion.choices[0]?.message?.content || '').slice(0, 8000), trace.redactions, credentials) },
           { role: 'user', content: 'Your previous response did not satisfy the required JSON schema. Return a corrected JSON value only.' }]
       });
       if (!matchesOutput(completion, validator)) throw new ApiError(502, 'schema_validation_failed', 'Provider output did not match the JSON schema after one repair.');
@@ -239,7 +259,8 @@ async function chat(req, res) {
       res.setHeader('x-tomato-provider', trace.provider);
       sendJson(res, 200, completion);
     }
-    if (!isInternal && !chaos && !safe.stream && !safe.tools?.length && !validator && team.shadow_model && team.shadow_model !== trace.model) {
+    if (!evaluatorKeys && !isInternal && !chaos && !safe.stream && !safe.tools?.length && !validator &&
+      team.shadow_model && team.shadow_model !== trace.model) {
       scheduleShadow(team, safe, completion, trace);
     }
   } catch (error) {
@@ -307,7 +328,7 @@ export async function handleGateway(req, res, onMiss = proxy) {
     if (req.method === 'POST' && path === '/v1/chat/completions') return await chat(req, res);
     if (req.method === 'GET' && path === '/v1/models') {
       if (!matchesSecret(bearer(req), internalToken)) await authenticate(bearer(req));
-      return sendJson(res, 200, { object: 'list', data: providers.map(provider => ({
+      return sendJson(res, 200, { object: 'list', data: (evaluatorKeysEnabled ? evaluatorModels : providers).map(provider => ({
         id: provider.model, object: 'model', created: 0, owned_by: provider.name
       })) });
     }
@@ -315,7 +336,7 @@ export async function handleGateway(req, res, onMiss = proxy) {
       service: 'gateway', mode: demo ? 'demo' : 'live', providers: providers.length, ...traceCounts()
     });
     if (req.method === 'GET' && path === '/api/eval/providers' && evalHooks) return sendJson(res, 200, {
-      providers: providers.map(provider => provider.name)
+      providers: (evaluatorKeysEnabled ? evaluatorModels : providers).map(provider => provider.name)
     });
     if (req.method === 'GET' && path === '/internal/providers') {
       if (!matchesSecret(bearer(req), internalToken)) throw new ApiError(404, 'not_found', 'Not found.');
@@ -328,11 +349,11 @@ export async function handleGateway(req, res, onMiss = proxy) {
   }
 }
 
-export async function invokeChat(teamId, route, body, pin) {
+export async function invokeChat(teamId, route, body, pin, evaluatorKeys) {
   const req = Readable.from([Buffer.from(JSON.stringify({ ...body, stream: false }))]);
   req.headers = {
     authorization: `Bearer ${internalToken}`, 'x-tomato-team-id': teamId,
-    'x-tomato-route': route, 'x-tomato-pin': String(pin)
+    'x-tomato-route': route, 'x-tomato-pin': String(pin), ...evaluatorKeyHeaders(evaluatorKeys)
   };
   const headers = new Map();
   let status;

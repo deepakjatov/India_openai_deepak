@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { getVercelOidcToken } from '@vercel/oidc';
 import { providerTimeout, demo, functionMode } from './config.mjs';
@@ -19,12 +19,31 @@ function adapter(name, key, model, url, input, output, quality, latency) {
   };
 }
 
-export const providers = [
+const catalog = [
   adapter('openai', process.env.OPENAI_API_KEY, process.env.OPENAI_MODEL || 'gpt-4.1-mini',
     'https://api.openai.com/v1/chat/completions', 34, 136, 2, 650),
   adapter('gemini', process.env.GEMINI_API_KEY, process.env.GEMINI_MODEL || 'gemini-2.5-flash',
     'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', 25.5, 212.5, 1, 500)
-].filter(provider => demo || provider.key || provider.managed);
+];
+
+export const providers = catalog.filter(provider => demo || provider.key || provider.managed);
+export const evaluatorModels = catalog.map(({ name, model }) => ({ name, model }));
+
+// Separate evaluator accounts on a team keep independent circuit state.
+const evaluatorCircuits = new Map();
+export function evaluatorProviders(teamId, keys) {
+  const fingerprint = createHash('sha256').update(JSON.stringify([keys.openai, keys.gemini])).digest('hex');
+  const scope = `${teamId}:${fingerprint}`;
+  let entries = evaluatorCircuits.get(scope);
+  if (!entries) {
+    entries = catalog.map(provider => ({ ...provider, key: undefined, managed: false,
+      failures: 0, openUntil: 0, probing: false, epoch: 0 }));
+  }
+  evaluatorCircuits.delete(scope);
+  if (evaluatorCircuits.size >= 1024) evaluatorCircuits.delete(evaluatorCircuits.keys().next().value);
+  evaluatorCircuits.set(scope, entries);
+  return entries.filter(provider => Object.hasOwn(keys, provider.name));
+}
 
 const chooser = {
   cheapest: (a, b) => a.input + a.output * 0.4 - b.input - b.output * 0.4,
@@ -32,10 +51,10 @@ const chooser = {
   best_quality: (a, b) => b.quality - a.quality
 };
 
-export function candidates(model, policy, request = {}) {
-  const preferred = providers.find(provider => provider.model === model || provider.name === model);
+export function candidates(model, policy, request = {}, available = providers) {
+  const preferred = available.find(provider => provider.model === model || provider.name === model);
   if (request.pin) return preferred ? [preferred] : [];
-  const sorted = [...providers].sort(chooser[policy]);
+  const sorted = [...available].sort(chooser[policy]);
   return preferred ? [preferred, ...sorted.filter(provider => provider !== preferred)] : sorted;
 }
 
@@ -114,25 +133,26 @@ function providerBody(body, provider) {
   return payload;
 }
 
-export async function callProvider(provider, body) {
+export async function callProvider(provider, body, evaluatorKey) {
   const start = performance.now();
-  if (demo) {
+  if (demo && !evaluatorKey) {
     const completion = demoCompletion(provider, body);
     const delay = Number(process.env.DEMO_PROVIDER_DELAY_MS ?? 75);
     if (body.stream) return { stream: demoStream(completion, delay), start };
     await new Promise(resolve => setTimeout(resolve, delay));
     return { completion, start, ms: performance.now() - start };
   }
-  let key = provider.key;
-  if (provider.managed) {
+  const direct = evaluatorKey ? { ...provider, managed: false } : provider;
+  let key = evaluatorKey || direct.key;
+  if (direct.managed) {
     try { key = process.env.AI_GATEWAY_API_KEY || await getVercelOidcToken(); }
     catch { throw new ProviderError(401, 'upstream_credentials_unavailable'); }
   }
-  const url = provider.managed ? 'https://ai-gateway.vercel.sh/v1/chat/completions' : provider.url;
+  const url = direct.managed ? 'https://ai-gateway.vercel.sh/v1/chat/completions' : direct.url;
   const response = await fetch(url, {
     method: 'POST', signal: AbortSignal.timeout(providerTimeout), redirect: 'error',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-    body: JSON.stringify(providerBody(body, provider))
+    body: JSON.stringify(providerBody(body, direct))
   });
   if (!response.ok) {
     await response.body?.cancel();

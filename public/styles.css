@@ -154,6 +154,9 @@ pre { background: #f5f6f0; border: 1px solid var(--line); border-radius: 9px; ma
 .prompt-row .snippet { font-size: 12px; margin-top: 6px; color: var(--muted); line-height: 1.5; }
 .prompt-row .actions { justify-content: flex-end; }
 .answer { line-height: 1.65; white-space: pre-wrap; }
+.evaluator-keys { border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; }
+.evaluator-keys summary { cursor: pointer; font-weight: 650; font-size: 12px; }
+.evaluator-keys[open] summary { margin-bottom: 8px; }
 .workflow { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 7px; }
 .workflow li { background: #f8f8f4; border-radius: 8px; padding: 8px 10px; }
 .result { min-height: 100px; }

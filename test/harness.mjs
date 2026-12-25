@@ -74,14 +74,16 @@ export const auth = apiKey => ({ authorization: `Bearer ${apiKey}` });
 export const chat = (base, key, content, options = {}, headers = {}) => json(base, '/v1/chat/completions',
   { model: 'auto', messages: [{ role: 'user', content }], ...options }, { ...auth(key), ...headers });
 
-export async function startFunctionHarness() {
+export async function startFunctionHarness({ evaluatorKeys = false } = {}) {
   const port = await openPort();
   const base = `http://127.0.0.1:${port}`;
   const token = randomBytes(32).toString('hex');
-  const entry = "import { createServer } from 'node:http'; import handler from './api/platform.mjs'; createServer(handler).listen(Number(process.env.PORT), '127.0.0.1');";
+  const fixture = evaluatorKeys ? "import './test/evaluator-provider-fixture.mjs';" : '';
+  const entry = `${fixture} import { createServer } from 'node:http'; import handler from './api/platform.mjs'; createServer(handler).listen(Number(process.env.PORT), '127.0.0.1');`;
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', entry], {
     env: { ...process.env, PORT: String(port), TOMATO_FUNCTION_MODE: 'true', DEMO_MODE: 'false',
       TOMATO_HOSTED_PREVIEW: 'true', ENABLE_EVAL_HOOKS: 'true', PUBLIC_EVAL_OVERVIEW: 'true', TURSO_DATABASE_URL: '',
+      ENABLE_EVAL_BYOK: String(evaluatorKeys), OPENAI_MODEL: 'gpt-4.1-mini', GEMINI_MODEL: 'gemini-2.5-flash',
       ADMIN_TOKEN: '', ADMIN_TOKEN_HASH: createHash('sha256').update(token).digest('hex'), DEMO_PROVIDER_DELAY_MS: '5' },
     stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true
   });
