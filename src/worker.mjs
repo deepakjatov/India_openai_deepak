@@ -14,16 +14,17 @@ setInterval(async () => {
   finally { evaluateBusy = false; }
 }, 300);
 
-setInterval(() => {
-  try { consumeTraces(); } catch { console.warn('Trace store temporarily unavailable'); }
+setInterval(async () => {
+  try { await consumeTraces(); } catch { console.warn('Trace store temporarily unavailable'); }
 }, 150);
 
-setInterval(() => {
+setInterval(async () => {
   try {
     const now = Date.now();
-    run('DELETE FROM reservations WHERE expires_at<=?', now);
-    run('DELETE FROM cache WHERE expires_at<=?', now);
-    run('DELETE FROM traces WHERE ts<?', now - 30 * 86400000);
+    await run('DELETE FROM reservations WHERE expires_at<=?', now);
+    await run('DELETE FROM cache WHERE expires_at<=?', now);
+    await run('DELETE FROM traces WHERE ts<?', now - 30 * 86400000);
+    await run('DELETE FROM provision_limits WHERE minute<?', Math.floor(now / 60000) - 1440);
   } catch { console.warn('Maintenance temporarily unavailable'); }
 }, 60000);
 
@@ -33,7 +34,7 @@ const server = createServer(async (req, res) => {
     if (req.url !== '/internal/traces' || req.method !== 'POST' || !matchesSecret(bearer(req), internalToken)) throw missing('Not found.');
     const { traces } = await readJson(req);
     if (!Array.isArray(traces) || traces.length > 48) throw invalid('Invalid trace batch.');
-    enqueueTraces(traces);
+    await enqueueTraces(traces);
     sendJson(res, 202, { queued: traces.length });
   } catch (error) { sendError(res, error); }
 });

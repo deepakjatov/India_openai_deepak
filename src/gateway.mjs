@@ -1,8 +1,9 @@
 import { createServer, request as proxyRequest } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { setTimeout as pause } from 'node:timers/promises';
 import Ajv from 'ajv';
-import { controlUrl, demo, evalHooks, gatewayPort, internalToken, providerTimeout, publicHost, assertEnvironment } from './config.mjs';
+import { controlUrl, demo, evalHooks, functionMode, gatewayPort, internalToken, providerTimeout, publicHost, assertEnvironment } from './config.mjs';
 import { ApiError, bearer, event, invalid, listen, matchesSecret, readJson, sendError, sendJson, startSse } from './http.mjs';
 import { authenticate, chargeRpm, getTeam, hash, reserve, settle } from './store.mjs';
 import { enforceTopics, scrub, validateChat } from './guardrails.mjs';
@@ -10,6 +11,7 @@ import { resolvePrompt } from './prompts.mjs';
 import { cacheQuery, lookup, remember } from './cache.mjs';
 import { acquire, asProviderError, callProvider, candidates, price, providers, publicProviders, release, usageOf } from './providers.mjs';
 import { publishTrace, traceCounts } from './telemetry.mjs';
+import { background } from './background.mjs';
 
 assertEnvironment();
 const ajv = new Ajv({ strict: false, allErrors: false, validateFormats: false, ownProperties: true, addUsedSchema: false });
@@ -67,7 +69,7 @@ async function upstream(team, ranked, body, trace, chaos, consume) {
       const id = randomUUID();
       const quota = estimate(body, provider);
       try {
-        reserve(team.id, id, quota.tokens, quota.micros, providerTimeout + 30000);
+        await reserve(team.id, id, quota.tokens, quota.micros, providerTimeout + 30000);
       } catch (error) {
         release(provider, lease, 'cancelled', 0);
         if (!(error instanceof ApiError) || error.status !== 429) throw error;
@@ -103,7 +105,7 @@ async function upstream(team, ranked, body, trace, chaos, consume) {
       } finally {
         const micros = usage ? price(provider, usage) : 0;
         release(provider, lease, outcome === 'ok' ? 'ok' : last?.retryable && outcome !== 'cancelled' ? 'retryable' : 'cancelled', firstMs);
-        settle(id, team.id, usage?.total_tokens || 0, micros);
+        await settle(id, team.id, usage?.total_tokens || 0, micros);
         trace.tokens += usage?.total_tokens || 0;
         trace.prompt_tokens += usage?.prompt_tokens || 0;
         trace.completion_tokens += usage?.completion_tokens || 0;
@@ -150,11 +152,11 @@ async function chat(req, res) {
   try {
     const token = bearer(req);
     const isInternal = matchesSecret(token, internalToken);
-    const key = isInternal ? null : authenticate(token);
-    const team = getTeam(isInternal ? String(req.headers['x-tomato-team-id'] || '') : key.team_id);
+    const key = isInternal ? null : await authenticate(token);
+    const team = await getTeam(isInternal ? String(req.headers['x-tomato-team-id'] || '') : key.team_id);
     if (!team) throw new ApiError(401, 'invalid_api_key', 'Team unavailable.');
     trace.team_id = team.id;
-    if (key) chargeRpm(key.id, team.rpm);
+    if (key) await chargeRpm(key.id, team.rpm);
     const body = await readJson(req);
     const payload = validateChat(body);
     const route = req.headers['x-tomato-route'] || 'default';
@@ -165,7 +167,7 @@ async function chat(req, res) {
     trace.policy = policy;
     enforceTopics(payload.messages, team.blocked_topics);
     if (body.tomato?.prompt) {
-      const prompt = resolvePrompt(body.tomato.prompt);
+      const prompt = await resolvePrompt(body.tomato.prompt);
       trace.prompt = { slug: prompt.slug, version: prompt.version };
       payload.messages = [{ role: 'system', content: prompt.content }, ...payload.messages];
     }
@@ -183,7 +185,7 @@ async function chat(req, res) {
     const query = cacheQuery(team, route, policy, ranked[0].model, safe, trace.redactions,
       isInternal || chaos || trace.variant || req.headers['x-tomato-cache'] === 'bypass');
     if (query) trace.cache = 'miss';
-    const cached = query && lookup(query);
+    const cached = query && await lookup(query);
     if (cached) {
       trace.cache = 'hit';
       trace.model = cached.model;
@@ -230,7 +232,7 @@ async function chat(req, res) {
     }
     if (query && !trace.fallback) {
       const redacted = scrub(completion);
-      try { remember(query, redacted); } catch { console.warn('Cache write failed'); }
+      try { await remember(query, redacted); } catch { console.warn('Cache write failed'); }
     }
     if (safe.stream) await sendBufferedStream(res, trace, completion, body.stream_options?.include_usage);
     else {
@@ -257,7 +259,7 @@ function scheduleShadow(team, body, primary, parent) {
   const provider = providers.find(provider => provider.model === team.shadow_model);
   if (!provider || shadows >= 4) return;
   shadows++;
-  setImmediate(async () => {
+  const execute = async () => {
     const start = performance.now();
     const trace = {
       id: randomUUID(), ts: Date.now(), team_id: team.id, route: 'shadow', status: 200, model: provider.model,
@@ -278,7 +280,9 @@ function scheduleShadow(team, body, primary, parent) {
       publishTrace(trace);
       shadows--;
     }
-  });
+  };
+  if (functionMode) background(execute, 'Shadow call failed');
+  else setImmediate(execute);
 }
 
 function proxy(req, res) {
@@ -296,13 +300,13 @@ function proxy(req, res) {
   req.pipe(upstream);
 }
 
-const server = createServer(async (req, res) => {
+export async function handleGateway(req, res, onMiss = proxy) {
   try {
     if (!req.url.startsWith('/') || req.url.startsWith('//')) throw invalid('Invalid path.');
     const path = new URL(req.url, 'http://local').pathname;
     if (req.method === 'POST' && path === '/v1/chat/completions') return await chat(req, res);
     if (req.method === 'GET' && path === '/v1/models') {
-      if (!matchesSecret(bearer(req), internalToken)) authenticate(bearer(req));
+      if (!matchesSecret(bearer(req), internalToken)) await authenticate(bearer(req));
       return sendJson(res, 200, { object: 'list', data: providers.map(provider => ({
         id: provider.model, object: 'model', created: 0, owned_by: provider.name
       })) });
@@ -318,9 +322,28 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 200, publicProviders());
     }
     if (path.startsWith('/internal/')) throw new ApiError(404, 'not_found', 'Not found.');
-    proxy(req, res);
+    await onMiss(req, res);
   } catch (error) {
     sendError(res, error);
   }
-});
-listen(server, gatewayPort, publicHost);
+}
+
+export async function invokeChat(teamId, route, body, pin) {
+  const req = Readable.from([Buffer.from(JSON.stringify({ ...body, stream: false }))]);
+  req.headers = {
+    authorization: `Bearer ${internalToken}`, 'x-tomato-team-id': teamId,
+    'x-tomato-route': route, 'x-tomato-pin': String(pin)
+  };
+  const headers = new Map();
+  let status;
+  let data;
+  const res = {
+    setHeader: (name, value) => headers.set(name, value),
+    writeHead: code => { status = code; },
+    end: value => { data = JSON.parse(value); res.writableEnded = true; }
+  };
+  await chat(req, res);
+  return { status, data, trace_id: headers.get('x-tomato-trace-id') };
+}
+
+if (!functionMode) listen(createServer((req, res) => handleGateway(req, res)), gatewayPort, publicHost);

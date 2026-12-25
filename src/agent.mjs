@@ -13,14 +13,14 @@ const tools = [
   functionTool('check_refund_policy', 'Check eligibility for a mock Tomato order that has already been looked up.')
 ];
 
-function toolResult(call, allowedIds, seen) {
+async function toolResult(call, allowedIds, seen) {
   const name = call.function?.name;
   let id;
   try { id = JSON.parse(call.function?.arguments).order_id?.toUpperCase(); } catch { /* handled below */ }
   if (!allowedIds.has(id)) return { error: 'Ask the customer to supply this order ID before looking it up.' };
   if (name !== 'lookup_order' && name !== 'check_refund_policy') return { error: 'Unknown tool.' };
   if (name === 'check_refund_policy' && !seen.has(id)) return { error: 'Look up the order before checking policy.' };
-  const order = get('SELECT * FROM orders WHERE id=?', id);
+  const order = await get('SELECT * FROM orders WHERE id=?', id);
   if (!order) return { error: 'Order not found. Please check the order ID.' };
   seen.add(id);
   if (name === 'lookup_order') return order;
@@ -51,7 +51,7 @@ export async function resolveRefund(teamId, input, language = 'English') {
     if (!message.tool_calls?.length || message.tool_calls.length > 4) break;
     messages.push({ role: 'assistant', content: message.content || null, tool_calls: message.tool_calls });
     for (const call of message.tool_calls) {
-      const result = toolResult(call, allowedIds, seen);
+      const result = await toolResult(call, allowedIds, seen);
       steps.push({ tool: scrub(call.function.name), result, trace_id });
       messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
     }

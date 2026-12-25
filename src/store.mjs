@@ -1,18 +1,14 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { dbPath, spendMicros } from './config.mjs';
+import { createClient } from '@libsql/client/web';
+import { dbPath, demo, deploymentBudget, functionMode, remoteDatabase, spendMicros } from './config.mjs';
 import { ApiError, invalid, missing } from './http.mjs';
 
 export const hash = value => createHash('sha256').update(value).digest('hex');
-mkdirSync(dirname(dbPath), { recursive: true });
-export const db = new DatabaseSync(dbPath);
-db.exec(`
-  PRAGMA busy_timeout=1500;
-  PRAGMA journal_mode=WAL;
-  PRAGMA synchronous=NORMAL;
-  PRAGMA foreign_keys=ON;
+const schema = `
   CREATE TABLE IF NOT EXISTS teams (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, policy TEXT NOT NULL, routes TEXT NOT NULL,
     rpm INTEGER NOT NULL, budget_tokens INTEGER, budget_micros INTEGER,
@@ -31,6 +27,8 @@ db.exec(`
     tokens INTEGER NOT NULL, micros INTEGER NOT NULL, expires_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS reservation_team ON reservations(team_id, expires_at);
+  CREATE TABLE IF NOT EXISTS provision_limits (minute INTEGER PRIMARY KEY, creations INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS system_teams (name TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id));
   CREATE TABLE IF NOT EXISTS cache (
     id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id), scope TEXT NOT NULL,
     signature TEXT NOT NULL, vector TEXT NOT NULL, completion TEXT NOT NULL,
@@ -64,26 +62,86 @@ db.exec(`
     ('TM-2089','Paneer Tikka Bowl',349,'cancelled',0),
     ('TM-3105','Masala Dosa Combo',299,'delivered',12),
     ('TM-4206','Chocolate Brownie',189,'refunded',2);
-`);
+`;
+
+const remote = remoteDatabase ? createClient({ url: remoteDatabase, authToken: process.env.TURSO_AUTH_TOKEN }) : null;
+const storageUnavailable = () => new ApiError(503, 'database_unconfigured', 'Connect a Turso database to this Vercel project.');
+let db;
+let initialized;
+if (!remote && (!functionMode || demo)) {
+  if (!functionMode) mkdirSync(dirname(dbPath), { recursive: true });
+  db = new DatabaseSync(functionMode ? ':memory:' : dbPath);
+  db.exec('PRAGMA busy_timeout=1500; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;');
+  db.exec(schema);
+}
+
+export function initializeStorage() {
+  if (db) return Promise.resolve();
+  if (!remote) throw storageUnavailable();
+  if (!initialized) {
+    const statements = schema.split(';').map(sql => sql.trim()).filter(Boolean);
+    initialized = remote.batch(statements, 'write').catch(error => {
+      initialized = undefined;
+      throw error;
+    });
+  }
+  return initialized;
+}
+
+const activeTransaction = new AsyncLocalStorage();
+let localWriter = Promise.resolve();
 
 const statements = new Map();
 const statement = sql => {
   if (!statements.has(sql)) statements.set(sql, db.prepare(sql));
   return statements.get(sql);
 };
-export const get = (sql, ...params) => statement(sql).get(...params);
-export const all = (sql, ...params) => statement(sql).all(...params);
-export const run = (sql, ...params) => statement(sql).run(...params);
+async function execute(method, sql, params) {
+  const tx = activeTransaction.getStore();
+  if (remote) {
+    if (!tx) await initializeStorage();
+    const { rows, rowsAffected } = await (tx || remote).execute({ sql, args: params });
+    if (method === 'run') return { changes: rowsAffected };
+    return method === 'get' ? rows[0] : rows;
+  }
+  if (!db) throw storageUnavailable();
+  if (!tx) await localWriter;
+  return statement(sql)[method](...params);
+}
+export const get = (sql, ...params) => execute('get', sql, params);
+export const all = (sql, ...params) => execute('all', sql, params);
+export const run = (sql, ...params) => execute('run', sql, params);
 
-export function transaction(fn) {
-  db.exec('BEGIN IMMEDIATE');
+export async function transaction(fn) {
+  if (activeTransaction.getStore()) return fn();
+  if (remote) {
+    await initializeStorage();
+    const tx = await remote.transaction('write');
+    try {
+      const result = await activeTransaction.run(tx, fn);
+      await tx.commit();
+      return result;
+    } finally {
+      tx.close();
+    }
+  }
+  if (!db) throw storageUnavailable();
+  const previous = localWriter;
+  let unlock;
+  localWriter = new Promise(resolve => { unlock = resolve; });
+  await previous;
   try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = await activeTransaction.run(true, fn);
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  } finally {
+    unlock();
   }
 }
 
@@ -117,16 +175,16 @@ export function teamSettings(input, previous = {}) {
   return value;
 }
 
-function writeTeam(id, value, create) {
+async function writeTeam(id, value, create) {
   const fields = [value.name, value.policy, JSON.stringify(value.routes), value.rpm, value.budget_tokens,
     value.budget_inr === null ? null : spendMicros(value.budget_inr), JSON.stringify(value.blocked_topics),
     value.cache_threshold, value.cache_ttl, value.shadow_model, value.ab_model, value.ab_percent];
   if (create) {
-    run(`INSERT INTO teams (name,policy,routes,rpm,budget_tokens,budget_micros,blocked_topics,
+    await run(`INSERT INTO teams (name,policy,routes,rpm,budget_tokens,budget_micros,blocked_topics,
       cache_threshold,cache_ttl,shadow_model,ab_model,ab_percent,id,created_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, ...fields, id, Date.now());
   } else {
-    run(`UPDATE teams SET name=?,policy=?,routes=?,rpm=?,budget_tokens=?,budget_micros=?,blocked_topics=?,
+    await run(`UPDATE teams SET name=?,policy=?,routes=?,rpm=?,budget_tokens=?,budget_micros=?,blocked_topics=?,
       cache_threshold=?,cache_ttl=?,shadow_model=?,ab_model=?,ab_percent=? WHERE id=?`, ...fields, id);
   }
 }
@@ -140,60 +198,63 @@ export function decodeTeam(row) {
   };
 }
 
-export const getTeam = id => decodeTeam(get('SELECT * FROM teams WHERE id=?', id));
+export const getTeam = async id => decodeTeam(await get('SELECT * FROM teams WHERE id=?', id));
 
-export function issueKey(teamId) {
-  if (!getTeam(teamId)) throw missing('Team does not exist.');
+export async function issueKey(teamId) {
+  if (!await getTeam(teamId)) throw missing('Team does not exist.');
   const apiKey = `tmt_${randomBytes(30).toString('base64url')}`;
   const id = randomUUID();
-  run('INSERT INTO keys(id,team_id,digest,prefix,created_at) VALUES (?,?,?,?,?)',
+  await run('INSERT INTO keys(id,team_id,digest,prefix,created_at) VALUES (?,?,?,?,?)',
     id, teamId, hash(apiKey), apiKey.slice(0, 12), Date.now());
   return { id, api_key: apiKey };
 }
 
 export function createTeam(input) {
   const value = teamSettings(input);
-  return transaction(() => {
+  return transaction(async () => {
     const id = randomUUID();
-    writeTeam(id, value, true);
-    return { team: getTeam(id), ...issueKey(id) };
+    await writeTeam(id, value, true);
+    return { team: await getTeam(id), ...await issueKey(id) };
   });
 }
 
 export function updateTeam(id, input) {
-  return transaction(() => {
-    const previous = getTeam(id);
+  return transaction(async () => {
+    const previous = await getTeam(id);
     if (!previous) throw missing('Team does not exist.');
-    writeTeam(id, teamSettings(input, previous), false);
+    await writeTeam(id, teamSettings(input, previous), false);
     return getTeam(id);
   });
 }
 
-export function readTeams() {
-  return all('SELECT * FROM teams ORDER BY created_at DESC').map(row => ({
+export async function readTeams() {
+  const teams = await all('SELECT * FROM teams ORDER BY created_at DESC');
+  const keys = await all('SELECT id,team_id,prefix,created_at,revoked_at FROM keys ORDER BY created_at DESC');
+  const byTeam = Map.groupBy(keys, key => key.team_id);
+  return teams.map(row => ({
     ...decodeTeam(row),
-    keys: all('SELECT id,prefix,created_at,revoked_at FROM keys WHERE team_id=? ORDER BY created_at DESC', row.id)
+    keys: (byTeam.get(row.id) || []).map(({ team_id, ...key }) => key)
   }));
 }
 
-export function authenticate(token) {
+export async function authenticate(token) {
   if (!token.startsWith('tmt_') || token.length > 100) throw new ApiError(401, 'invalid_api_key', 'A valid team API key is required.');
-  const key = get('SELECT id,team_id FROM keys WHERE digest=? AND revoked_at IS NULL', hash(token));
+  const key = await get('SELECT id,team_id FROM keys WHERE digest=? AND revoked_at IS NULL', hash(token));
   if (!key) throw new ApiError(401, 'invalid_api_key', 'A valid team API key is required.');
   return key;
 }
 
-export function chargeRpm(keyId, rpm) {
+export async function chargeRpm(keyId, rpm) {
   const minute = Math.floor(Date.now() / 60000);
-  const result = run(`UPDATE keys SET hits=CASE WHEN minute=? THEN hits+1 ELSE 1 END,minute=?
+  const result = await run(`UPDATE keys SET hits=CASE WHEN minute=? THEN hits+1 ELSE 1 END,minute=?
     WHERE id=? AND revoked_at IS NULL AND (minute<>? OR hits<?)`, minute, minute, keyId, minute, rpm);
   if (!result.changes) throw new ApiError(429, 'rate_limit_exceeded', 'Per-key requests per minute exceeded.', 60 - Math.floor(Date.now() / 1000) % 60);
 }
 
 export function reserve(teamId, id, tokens, micros, ttl) {
-  transaction(() => {
-    const team = get('SELECT tokens,micros,budget_tokens,budget_micros FROM teams WHERE id=?', teamId);
-    const held = get(`SELECT COALESCE(SUM(tokens),0) AS tokens,COALESCE(SUM(micros),0) AS micros
+  return transaction(async () => {
+    const team = await get('SELECT tokens,micros,budget_tokens,budget_micros FROM teams WHERE id=?', teamId);
+    const held = await get(`SELECT COALESCE(SUM(tokens),0) AS tokens,COALESCE(SUM(micros),0) AS micros
       FROM reservations WHERE team_id=? AND expires_at>?`, teamId, Date.now());
     if (team.budget_tokens !== null && team.tokens + held.tokens + tokens > team.budget_tokens) {
       throw new ApiError(429, 'token_budget_exceeded', 'Team token budget is exhausted or too low for this request.');
@@ -201,14 +262,42 @@ export function reserve(teamId, id, tokens, micros, ttl) {
     if (team.budget_micros !== null && team.micros + held.micros + micros > team.budget_micros) {
       throw new ApiError(429, 'spend_budget_exceeded', 'Team INR budget is exhausted or too low for this request.');
     }
-    run('INSERT INTO reservations VALUES (?,?,?,?,?)', id, teamId, tokens, micros, Date.now() + ttl);
+    if (deploymentBudget !== null) {
+      const usage = await get(`SELECT (SELECT COALESCE(SUM(micros),0) FROM teams) +
+        (SELECT COALESCE(SUM(micros),0) FROM reservations WHERE expires_at>?) AS micros`, Date.now());
+      if (usage.micros + micros > deploymentBudget) {
+        throw new ApiError(429, 'deployment_budget_exceeded', 'This deployment has reached its platform spend limit.');
+      }
+    }
+    await run('INSERT INTO reservations VALUES (?,?,?,?,?)', id, teamId, tokens, micros, Date.now() + ttl);
   });
 }
 
 export function settle(id, teamId, tokens, micros) {
-  transaction(() => {
-    if (run('DELETE FROM reservations WHERE id=?', id).changes && (tokens || micros)) {
-      run('UPDATE teams SET tokens=tokens+?,micros=micros+? WHERE id=?', tokens, micros, teamId);
+  return transaction(async () => {
+    if ((await run('DELETE FROM reservations WHERE id=?', id)).changes && (tokens || micros)) {
+      await run('UPDATE teams SET tokens=tokens+?,micros=micros+? WHERE id=?', tokens, micros, teamId);
     }
   });
+}
+
+export async function provisionSystemTeam(name, policy) {
+  const known = await get('SELECT team_id FROM system_teams WHERE name=?', name);
+  if (known) return known.team_id;
+  return transaction(async () => {
+    const existing = await get('SELECT team_id FROM system_teams WHERE name=?', name);
+    if (existing) return existing.team_id;
+    const team = await get('SELECT id FROM teams WHERE name=? ORDER BY created_at LIMIT 1', name);
+    const id = team?.id || randomUUID();
+    if (!team) await writeTeam(id, teamSettings({ name, policy, rpm: 300, budget_tokens: 1000000, budget_inr: 500 }), true);
+    await run('INSERT INTO system_teams VALUES (?,?)', name, id);
+    return id;
+  });
+}
+
+export async function limitProvisioning() {
+  const minute = Math.floor(Date.now() / 60000);
+  const result = await run(`INSERT INTO provision_limits VALUES (?,1)
+    ON CONFLICT(minute) DO UPDATE SET creations=creations+1 WHERE creations<100`, minute);
+  if (!result.changes) throw new ApiError(429, 'eval_rate_limit', 'Too many evaluation teams.', 60);
 }

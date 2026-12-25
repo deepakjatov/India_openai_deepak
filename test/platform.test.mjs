@@ -4,6 +4,7 @@ import { auth, chat, json, startHarness, waitFor } from './harness.mjs';
 import { scrub } from '../src/guardrails.mjs';
 import { sse } from '../src/http.mjs';
 import { acquire, release, retryableStatus } from '../src/providers.mjs';
+import { startFunctionHarness } from './harness.mjs';
 
 let platform, base;
 before(async () => {
@@ -209,4 +210,30 @@ test('shadow comparison and read-only MCP reporting', async () => {
   const report = await (await mcp('tools/call', { name: 'team_spend_yesterday' })).json();
   assert.equal(report.result.structuredContent.timezone, 'Asia/Kolkata');
   assert.ok(Array.isArray(report.result.structuredContent.teams));
+});
+
+test('Vercel production entry handles rewrites, public refund, and hashed admin access', async () => {
+  const instance = await startFunctionHarness();
+  try {
+    const target = instance.base;
+    const status = await (await json(target, '/api/platform?__tomato_path=/api/status')).json();
+    assert.equal(status.mode, 'demo');
+    assert.equal(status.persistent_storage, false);
+    const state = await (await json(target, '/api/admin/state')).json();
+    assert.equal(state.admin, false);
+    assert.equal((await json(target, '/api/admin/teams')).status, 401);
+    assert.equal((await json(target, '/api/admin/teams', undefined, auth(instance.token))).status, 200);
+    const refund = await json(target, '/api/platform?__tomato_path=/api/admin/refund',
+      { message: 'Is order TM-1042 eligible?' });
+    assert.equal(refund.status, 201);
+    const result = await refund.json();
+    assert.deepEqual(result.steps.map(step => step.tool), ['lookup_order', 'check_refund_policy']);
+    const trace = await waitFor(async () => {
+      const response = await json(target, `/api/admin/traces/${result.traces[0]}`);
+      return response.ok && await response.json();
+    });
+    assert.equal(trace.team_id, undefined);
+  } finally {
+    await instance.stop();
+  }
 });

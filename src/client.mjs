@@ -1,7 +1,14 @@
-import { gatewayUrl, internalToken } from './config.mjs';
+import { functionMode, gatewayUrl, internalToken } from './config.mjs';
 import { ApiError } from './http.mjs';
 
 export async function gatewayChat(teamId, route, body, pin = false) {
+  if (functionMode) {
+    const { invokeChat } = await import('./gateway.mjs');
+    const { status, data, trace_id } = await invokeChat(teamId, route, body, pin);
+    if (status >= 400) throw new ApiError(status, data.error?.code || 'gateway_error',
+      data.error?.message || 'The gateway could not complete the request.');
+    return { result: data, trace_id };
+  }
   const response = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', signal: AbortSignal.timeout(120000),
     headers: {

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { setTimeout as pause } from 'node:timers/promises';
 import { once } from 'node:events';
+import { createHash, randomBytes } from 'node:crypto';
 
 async function openPort() {
   const server = createServer();
@@ -72,3 +73,34 @@ export const json = (base, path, body, headers = {}, method = body === undefined
 export const auth = apiKey => ({ authorization: `Bearer ${apiKey}` });
 export const chat = (base, key, content, options = {}, headers = {}) => json(base, '/v1/chat/completions',
   { model: 'auto', messages: [{ role: 'user', content }], ...options }, { ...auth(key), ...headers });
+
+export async function startFunctionHarness() {
+  const port = await openPort();
+  const base = `http://127.0.0.1:${port}`;
+  const token = randomBytes(32).toString('hex');
+  const entry = "import { createServer } from 'node:http'; import handler from './api/platform.mjs'; createServer(handler).listen(Number(process.env.PORT), '127.0.0.1');";
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', entry], {
+    env: { ...process.env, PORT: String(port), TOMATO_FUNCTION_MODE: 'true', DEMO_MODE: 'false',
+      TOMATO_HOSTED_PREVIEW: 'true', ENABLE_EVAL_HOOKS: 'true', PUBLIC_EVAL_OVERVIEW: 'true', TURSO_DATABASE_URL: '',
+      ADMIN_TOKEN: '', ADMIN_TOKEN_HASH: createHash('sha256').update(token).digest('hex'), DEMO_PROVIDER_DELAY_MS: '5' },
+    stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true
+  });
+  let stderr = '';
+  child.stderr.on('data', data => { stderr += data; });
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exit = once(child, 'exit');
+    child.kill();
+    await exit;
+  };
+  try {
+    await waitFor(async () => {
+      if (child.exitCode !== null) throw new Error(stderr);
+      try { return (await json(base, '/api/status')).ok; } catch { return false; }
+    });
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return { base, token, stop };
+}

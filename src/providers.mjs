@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { providerTimeout, demo } from './config.mjs';
+import { getVercelOidcToken } from '@vercel/oidc';
+import { providerTimeout, demo, functionMode } from './config.mjs';
+
+const managedGateway = Boolean(process.env.AI_GATEWAY_API_KEY || (functionMode && process.env.USE_VERCEL_AI_GATEWAY === 'true'));
 import { sse } from './http.mjs';
 
 function adapter(name, key, model, url, input, output, quality, latency) {
@@ -11,7 +14,7 @@ function adapter(name, key, model, url, input, output, quality, latency) {
     throw new Error('Invalid provider price configuration');
   }
   return {
-    name, key, model, url, input: inputRate, output: outputRate, quality, latency,
+    name, key, model, url, managed: !key && managedGateway, input: inputRate, output: outputRate, quality, latency,
     failures: 0, openUntil: 0, probing: false, epoch: 0
   };
 }
@@ -21,7 +24,7 @@ export const providers = [
     'https://api.openai.com/v1/chat/completions', 34, 136, 2, 650),
   adapter('gemini', process.env.GEMINI_API_KEY, process.env.GEMINI_MODEL || 'gemini-2.5-flash',
     'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', 25.5, 212.5, 1, 500)
-].filter(provider => demo || provider.key);
+].filter(provider => demo || provider.key || provider.managed);
 
 const chooser = {
   cheapest: (a, b) => a.input + a.output * 0.4 - b.input - b.output * 0.4,
@@ -96,6 +99,10 @@ export const price = (provider, usage) => Math.round(provider.input * usage.prom
 function providerBody(body, provider) {
   const payload = { ...body, model: provider.model };
   if (body.stream) payload.stream_options = { include_usage: true };
+  if (provider.managed) {
+    payload.model = `${provider.name === 'gemini' ? 'google' : 'openai'}/${provider.model}`;
+    return payload;
+  }
   if (provider.name === 'gemini') {
     payload.max_tokens = payload.max_completion_tokens;
     delete payload.max_completion_tokens;
@@ -116,9 +123,15 @@ export async function callProvider(provider, body) {
     await new Promise(resolve => setTimeout(resolve, delay));
     return { completion, start, ms: performance.now() - start };
   }
-  const response = await fetch(provider.url, {
+  let key = provider.key;
+  if (provider.managed) {
+    try { key = process.env.AI_GATEWAY_API_KEY || await getVercelOidcToken(); }
+    catch { throw new ProviderError(401, 'upstream_credentials_unavailable'); }
+  }
+  const url = provider.managed ? 'https://ai-gateway.vercel.sh/v1/chat/completions' : provider.url;
+  const response = await fetch(url, {
     method: 'POST', signal: AbortSignal.timeout(providerTimeout), redirect: 'error',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${provider.key}` },
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
     body: JSON.stringify(providerBody(body, provider))
   });
   if (!response.ok) {

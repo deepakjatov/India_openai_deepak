@@ -6,7 +6,7 @@ import { resolvePrompt } from './prompts.mjs';
 import { gatewayChat } from './client.mjs';
 import { price, providers, usageOf } from './providers.mjs';
 
-export function createDataset(body) {
+export async function createDataset(body) {
   if (typeof body.name !== 'string' || !body.name.trim() || body.name.length > 100 ||
     !Array.isArray(body.cases) || body.cases.length < 1 || body.cases.length > 30) throw invalid('Dataset requires a name and 1–30 test cases.');
   for (const item of body.cases) {
@@ -17,14 +17,14 @@ export function createDataset(body) {
     }
   }
   const id = randomUUID();
-  run('INSERT INTO datasets VALUES (?,?,?,?)', id, scrub(body.name), JSON.stringify(scrub(body.cases)), Date.now());
+  await run('INSERT INTO datasets VALUES (?,?,?,?)', id, scrub(body.name), JSON.stringify(scrub(body.cases)), Date.now());
   return { id };
 }
 
-export const listDatasets = () => all('SELECT id,name,cases,created_at FROM datasets ORDER BY created_at DESC')
+export const listDatasets = async () => (await all('SELECT id,name,cases,created_at FROM datasets ORDER BY created_at DESC'))
   .map(({ cases, ...row }) => ({ ...row, case_count: JSON.parse(cases).length }));
 
-export function enqueueEval(spec, teamId) {
+export async function enqueueEval(spec, teamId) {
   const { dataset_id, slug, versions, models } = spec;
   if (typeof dataset_id !== 'string' || typeof slug !== 'string' || !Array.isArray(versions) || versions.length !== 2 ||
     versions[0] === versions[1] || !versions.every(Number.isInteger) ||
@@ -32,19 +32,19 @@ export function enqueueEval(spec, teamId) {
     !models.every(model => providers.some(provider => provider.model === model))) {
     throw invalid('Select a dataset, two distinct prompt versions and two distinct configured models.');
   }
-  const dataset = get('SELECT cases FROM datasets WHERE id=?', dataset_id);
+  const dataset = await get('SELECT cases FROM datasets WHERE id=?', dataset_id);
   if (!dataset) throw missing('Dataset not found.');
   for (const version of versions) {
-    for (const item of JSON.parse(dataset.cases)) resolvePrompt({ slug, version, variables: item.variables });
+    for (const item of JSON.parse(dataset.cases)) await resolvePrompt({ slug, version, variables: item.variables });
   }
   const id = randomUUID();
-  run('INSERT INTO eval_runs VALUES (?,?,?,?,?,?)', id, 'queued',
+  await run('INSERT INTO eval_runs VALUES (?,?,?,?,?,?)', id, 'queued',
     JSON.stringify({ dataset_id, slug, versions, models, team_id: teamId }), null, Date.now(), Date.now());
   return { id, status: 'queued' };
 }
 
-export function listEvals() {
-  return all('SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT 40').map(row => ({
+export async function listEvals() {
+  return (await all('SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT 40')).map(row => ({
     ...row, spec: JSON.parse(row.spec), result: row.result ? JSON.parse(row.result) : null
   }));
 }
@@ -65,24 +65,25 @@ function aggregate(records, spec, count) {
   return { cells, records, completed: records.length, total: count * cells.length };
 }
 
-export async function runNextEval() {
-  const job = transaction(() => {
-    const row = get(`SELECT * FROM eval_runs WHERE status='queued' OR (status='running' AND updated_at<?)
+export async function runNextEval(deadline = Infinity) {
+  const job = await transaction(async () => {
+    const row = await get(`SELECT * FROM eval_runs WHERE status='queued' OR (status='running' AND updated_at<?)
       ORDER BY created_at LIMIT 1`, Date.now() - 180000);
-    if (row) run("UPDATE eval_runs SET status='running',updated_at=? WHERE id=?", Date.now(), row.id);
+    if (row) await run("UPDATE eval_runs SET status='running',updated_at=? WHERE id=?", Date.now(), row.id);
     return row;
   });
   if (!job) return;
   try {
     const spec = JSON.parse(job.spec);
-    const cases = JSON.parse(get('SELECT cases FROM datasets WHERE id=?', spec.dataset_id).cases);
+    const cases = JSON.parse((await get('SELECT cases FROM datasets WHERE id=?', spec.dataset_id)).cases);
     const records = job.result ? JSON.parse(job.result).records : [];
     const completed = new Set(records.map(record => `${record.version}/${record.model}/${record.index}`));
     const tasks = spec.versions.flatMap(version => spec.models.flatMap(model =>
       cases.map((item, index) => ({ version, model, item, index }))))
       .filter(task => !completed.has(`${task.version}/${task.model}/${task.index}`));
+    let checkpoint = Promise.resolve();
     await Promise.all(Array.from({ length: Math.min(4, tasks.length) }, async () => {
-      while (tasks.length) {
+      while (tasks.length && Date.now() < deadline) {
         const { version, model, item, index } = tasks.shift();
         const start = performance.now();
         const record = { version, model, index, correct: false, micros: 0 };
@@ -100,12 +101,14 @@ export async function runNextEval() {
         }
         record.ms = Math.round(performance.now() - start);
         records.push(record);
-        run('UPDATE eval_runs SET result=?,updated_at=? WHERE id=?', JSON.stringify(aggregate(records, spec, cases.length)), Date.now(), job.id);
+        const result = JSON.stringify(aggregate(records, spec, cases.length));
+        checkpoint = checkpoint.then(() => run('UPDATE eval_runs SET result=?,updated_at=? WHERE id=?', result, Date.now(), job.id));
+        await checkpoint;
       }
     }));
-    run("UPDATE eval_runs SET status='completed',result=?,updated_at=? WHERE id=?",
+    await run('UPDATE eval_runs SET status=?,result=?,updated_at=? WHERE id=?', tasks.length ? 'queued' : 'completed',
       JSON.stringify(aggregate(records, spec, cases.length)), Date.now(), job.id);
   } catch {
-    run("UPDATE eval_runs SET status='failed',updated_at=? WHERE id=?", Date.now(), job.id);
+    await run("UPDATE eval_runs SET status='failed',updated_at=? WHERE id=?", Date.now(), job.id);
   }
 }

@@ -143,10 +143,10 @@ function overview(data) {
   main.innerHTML = `<section class="hero"><div class="hero-art"><i class="orbit"></i><i class="orbit second"></i><i class="orbit third"></i>
     <i class="node one"></i><i class="node red two"></i><i class="node three"></i><i class="node red four"></i>
     <div class="hero-core"><img src="/tomato.svg" alt=""></div></div>
-    <div class="hero-text"><span class="eyebrow">${isDemo() ? 'LOCAL SIMULATION' : 'GATEWAY CONTROL PLANE'}</span>
+    <div class="hero-text"><span class="eyebrow">${isDemo() ? (state.hosted ? 'HOSTED SIMULATION' : 'LOCAL SIMULATION') : 'GATEWAY CONTROL PLANE'}</span>
     <h1>Gateway overview</h1><p>Monitor model traffic, provider health, and team spend from one place.</p>
     <a class="button accent" href="#agent">Try the refund agent ${icon('arrow')}</a></div></section>
-    <div class="section-heading"><h2>Platform activity</h2><div class="actions">${isDemo() ?
+    <div class="section-heading"><h2>Platform activity</h2><div class="actions">${isDemo() && !state.hosted ?
       button('demo-traffic', 'Generate traffic', '', 'play') : ''}${filters()}</div></div>
     <div class="metric-grid">${stats.map(([label, value, detail, symbol]) => `<article class="card metric">
       <div class="metric-label">${label}<span class="metric-icon">${icon(symbol)}</span></div>
@@ -162,9 +162,9 @@ function overview(data) {
         '<p class="empty compact">Configure provider credentials to start routing.</p>'}</div></section></div>
     <div class="section-heading"><h2>Recent requests</h2><a class="button link" href="#traces">View traces ${icon('arrow')}</a></div>
     <section class="card table-card">${tracesTable(data.recent.slice(0, 8))}</section>
-    <div class="section-heading"><h2>Spend by team</h2></div>
+    ${state.admin ? `<div class="section-heading"><h2>Spend by team</h2></div>
     <section class="card table-card">${table(['Team', 'Requests', 'Tokens', 'P95 latency', 'Spend'],
-      data.by_team.map(team => [esc(team.name), num(team.count), num(team.tokens), ms(team.p95_ms), money(team.spend_inr)]))}</section>`;
+      data.by_team.map(team => [esc(team.name), num(team.count), num(team.tokens), ms(team.p95_ms), money(team.spend_inr)]))}</section>` : ''}`;
   drawChart(data.series);
 }
 
@@ -176,7 +176,7 @@ function tracePage(data) {
     <div class="card table-card">${table(['Shadow model', 'Paired requests', 'Exact agreement', 'Shadow P95', 'Primary mean', 'Spend'],
       data.shadows.map(row => [esc(row.model), num(row.paired), percent(row.agreement), ms(row.p95_ms), ms(row.primary_latency_ms), money(row.spend_inr)]), 'No shadow traffic.')}</div>
     </section>` : '';
-  main.innerHTML = `${headings('Request traces', 'Inspect routing decisions, retries, cache results, and provider usage.', filters(true))}
+  main.innerHTML = `${headings('Request traces', 'Inspect routing decisions, retries, cache results, and provider usage.', filters(state.admin))}
     <section class="card table-card">${tracesTable(data.recent)}</section>${reports}`;
 }
 
@@ -343,12 +343,12 @@ async function render({ quiet = false } = {}) {
     state = nextState;
     const connection = document.querySelector('#connection');
     connection.className = state.providers.length ? 'status good' : 'status';
-    connection.innerHTML = `<i></i>${isDemo() ? 'Local demo' : state.providers.length ? 'Gateway online' : 'No providers configured'}`;
+    connection.innerHTML = `<i></i>${isDemo() ? (state.hosted ? 'Hosted demo' : 'Local demo') : state.providers.length ? 'Gateway online' : 'No providers configured'}`;
     document.querySelector('#workspace-mode').textContent = isDemo() ? 'Simulated providers' : 'Live environment';
     if (current === 'overview' || current === 'traces') {
       const [data, teamData] = await Promise.all([
         request(`/api/admin/dashboard?hours=${hours}${current === 'traces' && teamFilter ? `&team=${encodeURIComponent(teamFilter)}` : ''}`),
-        current === 'traces' ? request('/api/admin/teams') : Promise.resolve(null)
+        current === 'traces' && state.admin ? request('/api/admin/teams') : Promise.resolve(null)
       ]);
       if (version !== revision) return;
       chartObserver?.disconnect();
@@ -453,7 +453,7 @@ document.addEventListener('submit', async event => {
     const kind = form.dataset.form;
     if (kind === 'login') {
       token = fields.token;
-      await request('/api/admin/state');
+      if (!(await request('/api/admin/state')).admin) throw new Error('Invalid admin token.');
       sessionStorage.setItem('tomato-admin', token);
       await render();
       return;

@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import { timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
+import { adminToken, adminTokenHash } from './config.mjs';
 
 export class ApiError extends Error {
   constructor(status, code, message, retryAfter) {
@@ -17,6 +19,11 @@ export function matchesSecret(actual, expected) {
   const a = Buffer.from(actual);
   const b = Buffer.from(expected);
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function matchesAdmin(token) {
+  return matchesSecret(token, adminToken) || Boolean(adminTokenHash && token &&
+    matchesSecret(createHash('sha256').update(token).digest('hex'), adminTokenHash));
 }
 
 export async function readJson(req, limit = 256 * 1024) {

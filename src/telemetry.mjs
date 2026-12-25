@@ -1,5 +1,6 @@
-import { workerUrl, internalToken } from './config.mjs';
+import { functionMode, workerUrl, internalToken } from './config.mjs';
 import { run, transaction, all, get } from './store.mjs';
+import { background } from './background.mjs';
 
 const pending = [];
 let sending = false;
@@ -11,6 +12,13 @@ export function traceCounts() {
 }
 
 export function publishTrace(trace) {
+  if (functionMode) {
+    background(async () => {
+      await enqueueTraces([trace]);
+      await consumeTraces();
+    }, 'Trace worker unavailable');
+    return;
+  }
   if (pending.length >= 2048) {
     lost++;
     return;
@@ -43,19 +51,19 @@ async function flush() {
 }
 
 export function enqueueTraces(traces) {
-  transaction(() => {
-    for (const trace of traces) run('INSERT OR IGNORE INTO trace_queue VALUES (?,?)', trace.id, JSON.stringify(trace));
+  return transaction(async () => {
+    for (const trace of traces) await run('INSERT OR IGNORE INTO trace_queue VALUES (?,?)', trace.id, JSON.stringify(trace));
   });
 }
 
 export function consumeTraces() {
-  transaction(() => {
-    const batch = all('SELECT * FROM trace_queue LIMIT 200');
+  return transaction(async () => {
+    const batch = await all('SELECT * FROM trace_queue LIMIT 200');
     for (const row of batch) {
       const trace = JSON.parse(row.data);
-      run('INSERT OR IGNORE INTO traces VALUES (?,?,?,?,?)',
+      await run('INSERT OR IGNORE INTO traces VALUES (?,?,?,?,?)',
         row.id, trace.ts, trace.team_id || null, trace.status, row.data);
-      run('DELETE FROM trace_queue WHERE id=?', row.id);
+      await run('DELETE FROM trace_queue WHERE id=?', row.id);
     }
   });
 }
@@ -79,13 +87,14 @@ export function summarize(traces) {
   };
 }
 
-export function dashboard(hours, teamId) {
+export async function dashboard(hours, teamId) {
   const now = Date.now();
   const since = now - hours * 3600000;
-  const rows = teamId ? all('SELECT data FROM traces WHERE ts>=? AND team_id=? ORDER BY ts DESC', since, teamId) :
-    all('SELECT data FROM traces WHERE ts>=? ORDER BY ts DESC', since);
+  const rows = await (teamId ? all('SELECT data FROM traces WHERE ts>=? AND team_id=? ORDER BY ts DESC', since, teamId) :
+    all('SELECT data FROM traces WHERE ts>=? ORDER BY ts DESC', since));
   const traces = rows.map(row => JSON.parse(row.data));
-  const names = new Map(all('SELECT id,name FROM teams').map(team => [team.id, team.name]));
+  const teams = await all('SELECT id,name FROM teams');
+  const names = new Map(teams.map(team => [team.id, team.name]));
   const grouped = Map.groupBy(traces.filter(trace => trace.team_id), trace => trace.team_id);
   const byTeam = Array.from(grouped, ([id, teamTraces]) => ({ id, name: names.get(id), ...summarize(teamTraces) }))
     .sort((a, b) => b.spend_inr - a.spend_inr);
@@ -113,7 +122,7 @@ export function dashboard(hours, teamId) {
   };
 }
 
-export function getTrace(id) {
-  const row = get('SELECT data FROM traces WHERE id=?', id);
+export async function getTrace(id) {
+  const row = await get('SELECT data FROM traces WHERE id=?', id);
   return row ? JSON.parse(row.data) : null;
 }

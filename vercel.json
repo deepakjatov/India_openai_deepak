@@ -1,0 +1,25 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "outputDirectory": "public",
+  "functions": {
+    "api/platform.mjs": { "maxDuration": 300 }
+  },
+  "rewrites": [
+    { "source": "/v1/:path*", "destination": "/api/platform?__tomato_path=/v1/:path*" },
+    { "source": "/api/admin/:path*", "destination": "/api/platform?__tomato_path=/api/admin/:path*" },
+    { "source": "/api/eval/:path*", "destination": "/api/platform?__tomato_path=/api/eval/:path*" },
+    { "source": "/api/status", "destination": "/api/platform?__tomato_path=/api/status" },
+    { "source": "/healthz", "destination": "/api/platform?__tomato_path=/healthz" },
+    { "source": "/mcp", "destination": "/api/platform?__tomato_path=/mcp" }
+  ],
+  "headers": [
+    {
+      "source": "/",
+      "headers": [
+        { "key": "Content-Security-Policy", "value": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" }
+      ]
+    }
+  ]
+}

@@ -41,7 +41,21 @@ Set `ENABLE_EVAL_HOOKS=true` on the evaluation instance. Demo mode enables the h
 - `GET /api/eval/providers` returns `{"providers":["openai","gemini"]}` when both providers are configured.
 - `X-Tomato-Chaos: fail-provider=openai` makes the gateway skip OpenAI for that request. Select `model: "openai"` to exercise fallback explicitly. The same applies to `gemini`. Chaos bypasses the cache and does not alter breaker state.
 
-## Deploy with real providers
+## Deploy on Vercel
+
+Import the Git repository as an **Other** project. [vercel.json](vercel.json) serves the dashboard and routes the gateway contract to the Node.js function.
+
+1. Connect a Turso Cloud database through Vercel Storage. The integration supplies `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. For a self-managed database, set both as project environment variables.
+2. Set `ADMIN_TOKEN` to a high-entropy secret of at least 24 characters, or set `ADMIN_TOKEN_HASH` to its SHA-256 hex digest. Use the original token to sign in through **Teams & keys**.
+3. Add `OPENAI_API_KEY` and `GEMINI_API_KEY`, or set `USE_VERCEL_AI_GATEWAY=true` on a team with AI Gateway access and enable the project's OIDC token. Direct provider credentials take precedence for their corresponding provider.
+4. For the competition deployment, set `ENABLE_EVAL_HOOKS=true`. To let reviewers see the dashboard and try the mock refund agent without an admin token, set `PUBLIC_EVAL_OVERVIEW=true`. `PLATFORM_BUDGET_INR` bounds admission across all teams on Vercel and defaults to ₹300 for the database's lifetime.
+5. Redeploy after connecting storage or updating environment variables. Run `npm run smoke:live` with `TOMATO_URL` set to the production alias. This sends billable requests to both real providers.
+
+`TOMATO_HOSTED_PREVIEW=true` enables a labeled, in-memory simulator only while Turso is unconfigured. Its data can reset between Vercel function instances. Connecting Turso and redeploying automatically selects live mode unless `DEMO_MODE=true` is set. Keep the production alias on Vercel for the review window. [Vercel Turso integration](https://vercel.com/marketplace/tursocloud), [AI Gateway authentication](https://vercel.com/docs/ai-gateway/authentication-and-byok)
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the deployment topology, data model, and trade-offs.
+
+## Deploy with Docker and real providers
 
 1. Copy [.env.example](.env.example) to `.env`. Set separate high-entropy `ADMIN_TOKEN` and `INTERNAL_TOKEN` values, each at least 24 characters. Set `OPENAI_API_KEY` and `GEMINI_API_KEY` with access to the configured models. Configure the per-million-token INR rates for your account and exchange rate.
 2. On a host with Docker Compose, run `docker compose up --build -d`. Compose runs three containers with a shared local volume for SQLite. For a Node.js process supervisor on one host, `npm ci --omit=dev && npm start` launches the same three services on local ports.
@@ -98,4 +112,8 @@ npm test
 npm run bench
 ```
 
-The load test starts fresh local services, opens 50 concurrent SSE responses, and checks each for a terminal `[DONE]`. On Windows with Node 22.19, the measured p50 gateway overhead was **0.57 ms** and p95 was **0.98 ms**. The p95 client round trip was **105 ms** with the 35 ms simulated upstream delay. Gateway overhead measures the time before the first upstream dispatch plus local work before SSE headers, excluding the first upstream response wait. These measurements represent the local simulator run. Use the live smoke test separately for deployment and provider verification.
+The load test starts fresh local services, opens 50 concurrent SSE responses, and checks each for a terminal `[DONE]`. On Windows with Node 22.19, after adding the Vercel storage adapter, the measured p50 gateway overhead was **0.78 ms** and p95 was **1.58 ms**. The p95 client round trip was **150 ms** with the 35 ms simulated upstream delay. Gateway overhead measures the time before the first upstream dispatch plus local work before SSE headers, excluding the first upstream response wait. These measurements represent the local simulator run. Use the live smoke test separately for deployment and provider verification.
+
+## AI assistance
+
+OpenAI Codex assisted with implementation, tests, dashboard design, documentation, and the Vercel port. The demo eval fixtures and responses are deterministic. Live deployments use OpenAI and Gemini through the configured provider adapters.

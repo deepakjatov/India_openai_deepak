@@ -1,5 +1,4 @@
-import { adminToken } from './config.mjs';
-import { ApiError, bearer, matchesSecret, readJson, sendJson } from './http.mjs';
+import { ApiError, bearer, matchesAdmin, readJson, sendJson } from './http.mjs';
 import { all } from './store.mjs';
 
 const protocol = '2025-11-25';
@@ -12,11 +11,11 @@ const tool = {
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
 };
 
-function yesterday(limit) {
+async function yesterday(limit) {
   const day = 86400000;
   const offset = 19800000;
   const to = Math.floor((Date.now() + offset) / day) * day - offset;
-  const data = all(`SELECT teams.name AS team, SUM(json_extract(traces.data,'$.cost_micros')) / 1000000.0 AS spend_inr
+  const data = await all(`SELECT teams.name AS team, SUM(json_extract(traces.data,'$.cost_micros')) / 1000000.0 AS spend_inr
     FROM traces JOIN teams ON traces.team_id=teams.id WHERE traces.ts>=? AND traces.ts<?
     GROUP BY teams.id HAVING spend_inr>0 ORDER BY spend_inr DESC, team LIMIT ?`, to - day, to, limit);
   return { date: new Date(to - day + offset).toISOString().slice(0, 10), timezone: 'Asia/Kolkata', teams: data };
@@ -25,7 +24,7 @@ function yesterday(limit) {
 export async function handleMcp(req, res) {
   const origin = req.headers.origin;
   if (origin && new URL(origin).host !== req.headers.host) throw new ApiError(403, 'forbidden_origin', 'Origin is forbidden.');
-  if (!matchesSecret(bearer(req), adminToken)) {
+  if (!matchesAdmin(bearer(req))) {
     res.setHeader('www-authenticate', 'Bearer');
     throw new ApiError(401, 'admin_required', 'Provide an admin bearer token.');
   }
@@ -60,7 +59,7 @@ export async function handleMcp(req, res) {
   if (message.params?.name !== tool.name) return reject(-32602, 'Tool not found.');
   const limit = message.params.arguments?.limit ?? 1;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) return reject(-32602, 'Limit must be 1–20.');
-  const result = yesterday(limit);
+  const result = await yesterday(limit);
   const label = result.teams.length ? result.teams.map(team => `${team.team}: ₹${team.spend_inr.toFixed(4)}`).join('\n') : 'No team spend was recorded.';
   return respond({ content: [{ type: 'text', text: `${result.date} IST\n${label}` }], structuredContent: result });
 }

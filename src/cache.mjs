@@ -61,8 +61,8 @@ function embed(signature, original) {
   return [...concept, ...surface];
 }
 
-export function lookup(query) {
-  const rows = all(`SELECT vector,completion FROM cache WHERE team_id=? AND scope=? AND signature=?
+export async function lookup(query) {
+  const rows = await all(`SELECT vector,completion FROM cache WHERE team_id=? AND scope=? AND signature=?
     AND expires_at>? ORDER BY created_at DESC LIMIT 24`, query.teamId, query.scope, query.signature, Date.now());
   for (const row of rows) {
     const vector = JSON.parse(row.vector);
@@ -77,6 +77,6 @@ export function remember(query, completion) {
     typeof completion.choices[0].message?.content !== 'string' ||
     /\[REDACTED_/.test(completion.choices[0].message.content)) return;
   const id = hash(JSON.stringify([query.teamId, query.scope, query.signature]));
-  run('INSERT OR REPLACE INTO cache VALUES (?,?,?,?,?,?,?,?)', id, query.teamId, query.scope, query.signature,
+  return run('INSERT OR REPLACE INTO cache VALUES (?,?,?,?,?,?,?,?)', id, query.teamId, query.scope, query.signature,
     JSON.stringify(query.vector), JSON.stringify(completion), Date.now() + query.ttl * 1000, Date.now());
 }
